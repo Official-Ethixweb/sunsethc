@@ -36,8 +36,40 @@ const MAX_LENGTHS: Record<string, number> = {
   email: 200,
   address: 300,
   message: 5000,
-  service: 100,
+  service: 300,
+  source: 20,
+  website: 200,
 };
+
+// Best-effort per-IP limit kept in memory (it resets when the serverless
+// instance recycles). Stops one source from flooding the inbox and the
+// SMTP2GO quota. Vercel sets x-forwarded-for / x-real-ip itself.
+const RATE_LIMIT = 5;
+const RATE_WINDOW_MS = 10 * 60 * 1000;
+const hits = new Map<string, number[]>();
+
+function clientIp(request: Request): string {
+  const fwd = request.headers.get('x-forwarded-for');
+  const first = fwd ? fwd.split(',')[0].trim() : '';
+  return first || request.headers.get('x-real-ip') || 'unknown';
+}
+
+function isRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const recent = (hits.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (recent.length >= RATE_LIMIT) {
+    hits.set(ip, recent);
+    return true;
+  }
+  recent.push(now);
+  hits.set(ip, recent);
+  if (hits.size > 5000) {
+    for (const [key, times] of hits) {
+      if (times.every((t) => now - t >= RATE_WINDOW_MS)) hits.delete(key);
+    }
+  }
+  return false;
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -54,11 +86,30 @@ function singleLine(value: string): string {
 }
 
 export const POST: APIRoute = async ({ request }) => {
+  const ip = clientIp(request);
+  if (ip !== 'unknown' && isRateLimited(ip)) {
+    return new Response(
+      JSON.stringify({ error: 'Too many requests, please try again later or call us instead.' }),
+      { status: 429 }
+    );
+  }
+
   let payload: ContactPayload;
   try {
-    payload = await request.json();
+    const parsed: unknown = await request.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+    payload = parsed as ContactPayload;
   } catch {
     return new Response(JSON.stringify({ error: 'Invalid request body.' }), { status: 400 });
+  }
+
+  // Every field the forms send is a string; a number, object or array from a
+  // direct API call gets a clean 400 instead of a 500 further down.
+  for (const field of Object.keys(MAX_LENGTHS)) {
+    const value = (payload as Record<string, unknown>)[field];
+    if (value !== undefined && value !== null && typeof value !== 'string') {
+      return new Response(JSON.stringify({ error: 'Invalid request body.' }), { status: 400 });
+    }
   }
 
   // Honeypot tripped, pretend success so the bot moves on, but do nothing.
@@ -73,7 +124,7 @@ export const POST: APIRoute = async ({ request }) => {
     return new Response(JSON.stringify({ error: 'Please fill in all required fields.' }), { status: 400 });
   }
 
-  for (const [field, value] of Object.entries({ name, phone, email, address, message, service })) {
+  for (const [field, value] of Object.entries({ name, phone, email, address, message, service, source: payload.source })) {
     const limit = MAX_LENGTHS[field];
     if (typeof value === 'string' && limit && value.length > limit) {
       return new Response(JSON.stringify({ error: 'One of the fields is too long.' }), { status: 400 });
